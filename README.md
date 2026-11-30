@@ -1,5 +1,9 @@
 # RE4DLSS 2.0.0
 
+> **Linux/Proton fork:** This branch carries the REFramework/DXGI and AMD FSR compatibility patches.
+> See [Linux and Proton setup, build instructions, and validation limits](docs/LINUX-PROTON.md).
+> This is an experimental fork, not the official upstream release.
+
 REFramework plugin for **Resident Evil 4** (the 2023 remake, RE Engine, DirectX 12) that puts
 **NVIDIA DLSS** or **AMD FSR 3.1 / FSR 4** in place of the game's FSR 2 upscaler, and adds
 **DLSS or FSR frame generation** and **DLSS Ray Reconstruction** for the ray-traced
@@ -130,7 +134,7 @@ If the NVIDIA App has a DLSS model override for the game, it takes precedence ov
   picture keeps FSR 2, whatever its size (only the game's largest view gets DLSS or FSR 3/4).
 - With upscaling off (F9) or the dropdown on "Game's FSR 2 setting", the script puts the game's
   FSR 2 quality back.
-- FSR 3.1/4 through this add-on is untested on Radeon cards so far.
+- Upstream wrote these notes before testing FSR 3.1/4 on Radeon. See [the fork's Radeon/Proton validation](docs/LINUX-PROTON.md#validation-and-limits) for the startup results and their limits.
 - `RE4DLSS.log` next to `re4.exe` records what the add-on did and why it fell back to FSR 2, if
   it did; `streamline\sl.log` is NVIDIA's frame generation log.
 
