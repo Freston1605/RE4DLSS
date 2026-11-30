@@ -60,6 +60,12 @@ constexpr uint32_t kDepthCs = 0xd2efdab0;       // CS_UpscalingDepthTranslation
 constexpr uint32_t kVelocityCs = 0x5469503e;    // CS_UpscalingVelocityTranslate
 constexpr uint32_t kLumaCs = 0xaa8d773e;        // FSR 2 luminance pyramid (t0 = render-size colour)
 constexpr uint32_t kAccumulateCs = 0x226d3330;  // FSR 2 accumulate (u0 = output-size image)
+// Alternate FSR 2 pass IDs measured in two captures of Steam build 22377325.
+constexpr uint32_t kReactiveCsAlt = 0x1d2e90fa;
+constexpr uint32_t kDepthCsAlt = 0xc0628249;
+constexpr uint32_t kVelocityCsAlt = 0x717a6f15;
+constexpr uint32_t kLumaCsAlt = 0x6c3cfb13;
+constexpr uint32_t kAccumulateCsAlt = 0x238415e7;
 constexpr uint32_t kFinalPs = 0x9d1f6421;       // the scene + HUD texture -> back buffer
 constexpr int kToggleHotkey = VK_F9;
 
@@ -223,6 +229,11 @@ constexpr uint32_t kScreenSizeFloat = 92;  // byte 368
 // (1.3.1 with the RE4R Graphics Enhancement script: 70 fps without frame generation, 40 with it,
 // GPU at 40%). Present count when it was last read.
 std::atomic<uint64_t> g_rtSceneSeen{UINT64_MAX};
+
+// Bound the descriptor-table fallback to one valid match and at most 64 distinct probes per present.
+constexpr uint32_t kTableSceneProbeLimit = 64;
+std::atomic<uint32_t> g_tableSceneProbes{0};
+std::atomic<uint64_t> g_tableSceneFrame{UINT64_MAX};
 
 ListState* State(command_list* cl) { return cl->get_private_data<ListState>(); }
 
@@ -389,7 +400,7 @@ void OnBarrier(command_list* cl, uint32_t count, const resource* res, const reso
 
 // Is this constant buffer SceneInfo (screenSize = the render size, 1 / screenSize after it)? Keeps
 // a copy on the list if so. Each buffer range is looked at once per list.
-void CheckSceneInfo(command_list* cl, ListState& s, const buffer_range& r) {
+void CheckSceneInfo(command_list* cl, ListState& s, const buffer_range& r, bool fromTable = false) {
     const uint32_t w = g_sceneW.load(), h = g_sceneH.load();
     if (!w || !r.buffer.handle) return;
     for (const buffer_range& c : s.checked)
@@ -401,6 +412,13 @@ void CheckSceneInfo(command_list* cl, ListState& s, const buffer_range& r) {
     // (read through it, once such buffers were seen).
     if (d.type != resource_type::buffer || r.offset + kSceneInfoBytes > d.buffer.size) return;
     if (d.heap == memory_heap::default_ && !g_trackCopies.load(std::memory_order_relaxed)) return;
+    if (fromTable) {
+        if (r.size != UINT64_MAX && r.size < kSceneInfoBytes) return;
+        uint32_t n = g_tableSceneProbes.load(std::memory_order_relaxed);
+        do {
+            if (n >= kTableSceneProbeLimit) return;
+        } while (!g_tableSceneProbes.compare_exchange_weak(n, n + 1, std::memory_order_relaxed));
+    }
     float f[kSceneInfoBytes / 4];
     if (!ReadBuffer(dev, r, kSceneInfoBytes, f, nullptr)) return;
     // Right size, a view-projection matrix, unit view axes (transposeViewInvMat, floats 28-39) and
@@ -419,7 +437,10 @@ void CheckSceneInfo(command_list* cl, ListState& s, const buffer_range& r) {
     std::lock_guard<std::mutex> lock(g_sceneMutex);
     memcpy(g_lastScene, s.scene, kSceneInfoBytes);
     g_lastSceneValid = true;
-    if (++g_scenesFound == 1) Log("frame generation: SceneInfo found (%ux%u, buffer heap %d)", w, h, static_cast<int>(d.heap));
+    if (++g_scenesFound == 1)
+        Log("frame generation: SceneInfo found (%ux%u, buffer heap %d via %s)", w, h, static_cast<int>(d.heap),
+            fromTable ? "table CBV" : "root CBV");
+    if (fromTable) g_tableSceneFrame.store(g_presents.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 void OnDestroyList(command_list* cl) { cl->destroy_private_data<ListState>(); }
 
@@ -443,6 +464,33 @@ void OnBindTables(command_list* cl, shader_stage stages, pipeline_layout layout,
     st->Layout(layout);
     if (st->tables.size() < first + count) st->tables.resize(first + count, descriptor_table{0});
     for (uint32_t i = 0; i < count; ++i) st->tables[first + i] = tables[i];
+
+    // Some RE4 shader variants bind SceneInfo through a descriptor table instead of a root CBV.
+    const uint64_t frame = g_presents.load(std::memory_order_relaxed);
+    if (!g_sceneW.load(std::memory_order_relaxed) || !FrameGenWantsCamera() ||
+        g_tableSceneFrame.load(std::memory_order_relaxed) == frame ||
+        g_tableSceneProbes.load(std::memory_order_relaxed) >= kTableSceneProbeLimit) return;
+    const uint64_t rt = g_rtSceneSeen.load(std::memory_order_relaxed);
+    if (rt != UINT64_MAX && rt + 30 >= frame) return;
+    device* dev = cl->get_device();
+    descriptor_tracking* dt = dev->get_private_data<descriptor_tracking>();
+    if (!dt) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!tables[i].handle) continue;
+        const pipeline_layout_param p = dt->get_pipeline_layout_param(layout, first + i);
+        if (p.type != pipeline_layout_param_type::descriptor_table || !p.descriptor_table.ranges) continue;
+        for (uint32_t k = 0; k < p.descriptor_table.count; ++k) {
+            const descriptor_range& range = p.descriptor_table.ranges[k];
+            if (range.type != descriptor_type::constant_buffer || range.dx_register_space != 0 ||
+                range.dx_register_index != 0 || !range.count) continue;
+            descriptor_heap heap = {0};
+            uint32_t offset = 0;
+            dev->get_descriptor_heap_offset(tables[i], range.binding, 0, &heap, &offset);
+            if (!heap.handle) continue;
+            CheckSceneInfo(cl, *s, dt->get_buffer_range(heap, offset), true);
+            if (g_tableSceneFrame.load(std::memory_order_relaxed) == frame) return;
+        }
+    }
 }
 
 void OnPushDescriptors(command_list* cl, shader_stage stages, pipeline_layout layout, uint32_t param,
@@ -1612,14 +1660,25 @@ bool UpscalerOnDispatch(command_list* cl) {
     const uint32_t id = PipelineCs(s->pipe);
     if (RtOnDispatch(cl, *s, id)) return true;  // a skipped ray tracing denoise pass
     switch (id) {
+        case kReactiveCsAlt:
         case kReactiveCs:  // FSR 2's passes in order: reactive mask, velocity, depth, luminance (colour)
             s->chain = Chain();
             s->chain.reactive = ComputeView(cl->get_device(), s->compute, 0, true);
             return false;
+        case kVelocityCsAlt:
         case kVelocityCs: s->chain.motion = ComputeView(cl->get_device(), s->compute, 0, true); return false;
+        case kDepthCsAlt:
         case kDepthCs: s->chain.depth = ComputeView(cl->get_device(), s->compute, 0, true); return false;
+        case kLumaCsAlt:
         case kLumaCs: s->chain.color = ComputeView(cl->get_device(), s->compute, 0, false); return false;
+        case kAccumulateCsAlt:
         case kAccumulateCs: {
+            if (id == kAccumulateCsAlt) {
+                [[maybe_unused]] static const bool logged = [] {
+                    Log("FSR 2: matched alternate accumulate shader 238415e7");
+                    return true;
+                }();
+            }
             if (SecondaryView(cl, *s)) {  // e.g. the biosensor scope's picture: the game's FSR 2 does it
                 s->chain = Chain();
                 return false;
@@ -1698,6 +1757,7 @@ void UpscalerPresent(swapchain* sc) {
     WriteWantedQuality();
     dlss::EndFrame();
     fsr::EndFrame();
+    g_tableSceneProbes.store(0, std::memory_order_relaxed);
     ++g_presents;
     if (g_presents % 600 == 0) {
         const std::string d = FrameGenDiag();

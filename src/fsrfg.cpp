@@ -46,6 +46,7 @@ std::string g_loadError;
 
 ffxContext g_swapCtx = nullptr;   // FSR's swapchain
 IDXGISwapChain4* g_proxy = nullptr;  // not a counted reference of ours: the game owns it
+void** g_proxyVt = nullptr;          // its vtable as FSR made it (before another hook replaces it)
 ULONG g_ownRefs = 0;
 ID3D12CommandQueue* g_queue = nullptr;  // the game's (referenced)
 ID3D12Device* g_device = nullptr;       // referenced
@@ -290,7 +291,9 @@ void DestroyFrameGen() {
     c.swapChain = g_proxy;
     c.frameGenerationEnabled = false;
     c.frameID = ++g_frameId;
+    void* vt = SwapInProxyVtable(g_proxy);
     g_ffx.Configure(&g_fgCtx, &c.header);
+    RestoreProxyVtable(g_proxy, vt);
     g_ffx.DestroyContext(&g_fgCtx, nullptr);
     g_fgCtx = nullptr;
     g_enabled = false;
@@ -426,6 +429,7 @@ namespace {
 // Shared by both creation paths once FSR's swapchain exists.
 void Adopt(ID3D12CommandQueue* queue, IDXGISwapChain4* sc) {
     g_proxy = sc;
+    g_proxyVt = *reinterpret_cast<void***>(sc);
     queue->AddRef();
     g_queue = queue;
     if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&g_device)))) {
@@ -434,7 +438,8 @@ void Adopt(ID3D12CommandQueue* queue, IDXGISwapChain4* sc) {
         const ULONG n = sc->Release();
         g_ownRefs = n > 0 ? n - 1 : 0;
         g_status = "swapchain created";
-        rd::Log("FSR frame generation: the game's swapchain is FSR's (references: %lu, FSR's own %lu)", n, g_ownRefs);
+        rd::Log("FSR frame generation: the game's swapchain is FSR's (references: %lu, FSR's own %lu, vtable %p)",
+                n, g_ownRefs, static_cast<void*>(g_proxyVt));
     }
 }
 
@@ -503,6 +508,31 @@ IUnknown* Proxy() {
     return g_proxy;
 }
 
+// REFramework hooks the swapchain object by giving it a vtable of its own: a heap copy of DXGI's
+// methods. FSR's methods past IDXGISwapChain4 (waitForPresents, called from Present and configure)
+// are null there, which faulted at RIP 0. Calls into FSR get the swapchain's own vtable back; the
+// copy is put back afterwards, so REFramework's own hooks keep working.
+void* SwapInProxyVtable(void* sc) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (!sc || sc != g_proxy || !g_proxyVt || !g_proxyVt[54]) return nullptr;  // 54: waitForPresents
+    void*** pvt = static_cast<void***>(sc);
+    if (*pvt == g_proxyVt) return nullptr;
+    void** old = *pvt;
+    *pvt = g_proxyVt;  // the object's vtable field is heap memory (writable)
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        rd::Log("FSR frame generation: the swapchain's vtable was replaced (%p -> %p); FSR's methods restored while it runs",
+                static_cast<void*>(old), static_cast<void*>(g_proxyVt));
+    }
+    return old;
+}
+
+void RestoreProxyVtable(void* sc, void* vt) {
+    if (!sc || !vt) return;
+    *static_cast<void***>(sc) = static_cast<void**>(vt);
+}
+
 ULONG OwnReferences() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     return g_ownRefs;
@@ -529,7 +559,9 @@ void BeforePresent(bool enable, const FrameInputs* in, ID3D12Resource* hudless, 
             c.swapChain = g_proxy;
             c.frameGenerationEnabled = false;
             c.frameID = ++g_frameId;
+            void* vt = SwapInProxyVtable(g_proxy);
             g_ffx.Configure(&g_fgCtx, &c.header);
+            RestoreProxyVtable(g_proxy, vt);
             g_enabled = false;
             rd::Log("FSR frame generation paused");
         }
@@ -566,7 +598,9 @@ void BeforePresent(bool enable, const FrameInputs* in, ID3D12Resource* hudless, 
     c.HUDLessColor = hud ? Res(hud, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ) : FfxApiResource{};
     c.generationRect = {0, 0, static_cast<int32_t>(bbWidth), static_cast<int32_t>(bbHeight)};
     c.frameID = ++g_frameId;
+    void* vt = SwapInProxyVtable(g_proxy);
     const ffxReturnCode_t r = g_ffx.Configure(&g_fgCtx, &c.header);
+    RestoreProxyVtable(g_proxy, vt);
     if (r != FFX_API_RETURN_OK) {
         Submit(slot);  // whatever was recorded
         static int logged = 0;

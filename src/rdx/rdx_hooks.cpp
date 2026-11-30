@@ -40,6 +40,14 @@ constexpr int kMaxVts = 64;
 VtEntry g_vts[kMaxVts];
 std::mutex g_vtMutex;
 
+// The first original seen for a slot, for objects whose vtable is not one rdx patched. Another hook
+// (REFramework) hands back proxy objects with their own vtable, so the per-vtable entry misses; the
+// miss used to be a nullptr that was then called, faulting at RIP 0 a few seconds into startup. A
+// method's real implementation is the same code for every instance of a runtime class, so the first
+// original is a safe fallback for the same slot.
+void* g_origFallback[kSlotCount] = {};
+bool g_missLogged[kSlotCount] = {};
+
 inline void* OrigFor(void* obj, RdxSlot s) {
     void** vt = *static_cast<void***>(obj);
     for (VtEntry& e : g_vts) {
@@ -47,7 +55,26 @@ inline void* OrigFor(void* obj, RdxSlot s) {
         if (v == vt) return e.orig[s];
         if (!v) break;
     }
-    return nullptr;
+    // Another hook's heap vtable keeps the methods rdx never patches (QueryInterface, AddRef...),
+    // so the class it was copied from is still identifiable. Match those and use that class's
+    // original; the first-original fallback can belong to a different swapchain (or interface).
+    static const int stable[] = {0, 1, 3, 4, 5, 6, 7};
+    VtEntry* match = nullptr;
+    int best = 0;
+    for (VtEntry& e : g_vts) {
+        void** v = e.vt.load(std::memory_order_acquire);
+        if (!v) break;
+        int same = 0;
+        for (int i : stable) same += v[i] == vt[i];
+        if (same > best) best = same, match = &e;
+    }
+    if (match && best >= 5 && match->orig[s]) return match->orig[s];
+    if (!g_missLogged[s]) {
+        g_missLogged[s] = true;
+        Log("object vtable %p is not one rdx hooked; slot %d falls back to its first original %p",
+            static_cast<void*>(vt), g_slot[s], g_origFallback[s]);
+    }
+    return g_origFallback[s];
 }
 
 template <typename F>
@@ -81,6 +108,7 @@ void Patch(void* obj, std::initializer_list<Hook> hooks) {
         void** slot = vt + g_slot[h.slot];
         if (*slot == h.fn) continue;
         e->orig[h.slot] = *slot;  // before the vtable is published, before the slot points at us
+        if (!g_origFallback[h.slot]) g_origFallback[h.slot] = e->orig[h.slot];
     }
     if (fresh) e->vt.store(vt, std::memory_order_release);
     for (const Hook& h : hooks) {

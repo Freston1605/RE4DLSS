@@ -40,6 +40,12 @@ HRESULT CreateSwapChain(IDXGIFactory* factory, ID3D12CommandQueue* queue, DXGI_S
 IUnknown* Proxy();
 ULONG OwnReferences();
 
+// Another hook (REFramework) can replace the swapchain's vtable with its own, dropping FSR's
+// methods; these swap FSR's own back for the duration of a call into FSR. SwapIn returns the
+// previous vtable (null if nothing was swapped), to be passed to Restore.
+void* SwapInProxyVtable(void* swapchain);
+void RestoreProxyVtable(void* swapchain, void* vtable);
+
 // Right before the game's Present of each frame (on the presenting thread): configures frame
 // generation for this frame and records + submits the prepare pass on the game's queue.
 // <in> null: this frame has no inputs (frame generation then pauses after a few such frames).

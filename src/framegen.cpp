@@ -799,7 +799,7 @@ struct PatchRecord {
     void* hook;
     void* original;
 };
-PatchRecord g_patches[8];
+PatchRecord g_patches[16];
 int g_patchCount = 0;
 
 void Write(void** entry, void* value) {
@@ -813,7 +813,7 @@ bool Patch(void* object, int slot, void* hook, void** original) {
     void** entry = &(*static_cast<void***>(object))[slot];
     for (int i = 0; i < g_patchCount; ++i)
         if (g_patches[i].entry == entry && *entry == hook) return true;  // already ours
-    if (g_patchCount == 8) return false;
+    if (g_patchCount == 16) return false;
     *original = *entry;
     g_patches[g_patchCount++] = {entry, hook, *original};
     Write(entry, hook);
@@ -829,27 +829,60 @@ void Unpatch() {
 
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
+using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using ResizeTargetFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, const DXGI_MODE_DESC*);
+using ResizeBuffers1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*, IUnknown* const*);
 using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
 using CreateForHwndFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
                                                     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
 PresentFn g_present = nullptr;
 Present1Fn g_present1 = nullptr;
+ResizeBuffersFn g_resizeBuffers = nullptr;
+ResizeTargetFn g_resizeTarget = nullptr;
+ResizeBuffers1Fn g_resizeBuffers1 = nullptr;
 CreateSwapChainFn g_createSwapChain = nullptr;
 CreateForHwndFn g_createForHwnd = nullptr;
 
 HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     const bool frame = (flags & DXGI_PRESENT_TEST) == 0;
+    void* vt = fsrfg::SwapInProxyVtable(sc);
     if (frame) BeforePresent();
     const HRESULT hr = g_present(sc, sync, flags);
     if (frame) AfterPresent();
+    fsrfg::RestoreProxyVtable(sc, vt);
     return hr;
 }
 
 HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* p) {
     const bool frame = (flags & DXGI_PRESENT_TEST) == 0;
+    void* vt = fsrfg::SwapInProxyVtable(sc);
     if (frame) BeforePresent();
     const HRESULT hr = g_present1(sc, sync, flags, p);
     if (frame) AfterPresent();
+    fsrfg::RestoreProxyVtable(sc, vt);
+    return hr;
+}
+
+// FSR's ResizeBuffers / ResizeTarget wait for the presents in flight, through its own vtable.
+HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags) {
+    void* vt = fsrfg::SwapInProxyVtable(sc);
+    const HRESULT hr = g_resizeBuffers(sc, n, w, h, f, flags);
+    fsrfg::RestoreProxyVtable(sc, vt);
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HookResizeTarget(IDXGISwapChain* sc, const DXGI_MODE_DESC* desc) {
+    void* vt = fsrfg::SwapInProxyVtable(sc);
+    const HRESULT hr = g_resizeTarget(sc, desc);
+    fsrfg::RestoreProxyVtable(sc, vt);
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HookResizeBuffers1(IDXGISwapChain3* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags,
+                                             const UINT* mask, IUnknown* const* queues) {
+    void* vt = fsrfg::SwapInProxyVtable(sc);
+    const HRESULT hr = g_resizeBuffers1(sc, n, w, h, f, flags, mask, queues);
+    fsrfg::RestoreProxyVtable(sc, vt);
     return hr;
 }
 
@@ -1098,6 +1131,7 @@ ReleaseFn g_release = nullptr;
 // context are shut down (AMD's order). Its references are counted with AddRef + Release (AddRef
 // isn't hooked).
 ULONG STDMETHODCALLTYPE HookRelease(IUnknown* o) {
+    void* vt = fsrfg::SwapInProxyVtable(o);
     if (o == fsrfg::Proxy()) {
         o->AddRef();
         const ULONG now = g_release(o);
@@ -1108,12 +1142,17 @@ ULONG STDMETHODCALLTYPE HookRelease(IUnknown* o) {
             fsrfg::BeforeSwapchainRelease();
         }
     }
-    return g_release(o);
+    const ULONG result = g_release(o);  // the real Release can shut FSR's swapchain down
+    if (result != 0) fsrfg::RestoreProxyVtable(o, vt);  // zero means the COM object was destroyed
+    return result;
 }
 
 void HookFsrProxy(IDXGISwapChain* sc) {
     const bool hooked = Patch(sc, 8, reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void**>(&g_present)) &&
                         Patch(sc, 22, reinterpret_cast<void*>(&HookPresent1), reinterpret_cast<void**>(&g_present1)) &&
+                        Patch(sc, 13, reinterpret_cast<void*>(&HookResizeBuffers), reinterpret_cast<void**>(&g_resizeBuffers)) &&
+                        Patch(sc, 14, reinterpret_cast<void*>(&HookResizeTarget), reinterpret_cast<void**>(&g_resizeTarget)) &&
+                        Patch(sc, 39, reinterpret_cast<void*>(&HookResizeBuffers1), reinterpret_cast<void**>(&g_resizeBuffers1)) &&
                         Patch(sc, 2, reinterpret_cast<void*>(&HookRelease), reinterpret_cast<void**>(&g_release));
     g_upgraded = hooked;
     Log("frame generation: swapchain created through FSR%s", hooked ? "" : " (present hook FAILED)");
